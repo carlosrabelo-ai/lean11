@@ -36,7 +36,10 @@
     Example: "WindowsTerminal","Calculator"
 
 .PARAMETER SkipOneDrive
-    Skip OneDrive removal (Debloat mode only)
+    Skip OneDrive removal (Image and Debloat modes)
+
+.PARAMETER KeepWorkDir
+    Preserve working and mount directories after Image mode completes or fails (Image mode only)
 
 .PARAMETER SkipRegistryOptimizations
     Skip registry optimizations (Debloat mode only)
@@ -71,16 +74,17 @@
     .\lean11.ps1 -Mode Image -ISO "C:\ISOs\Win11.iso" -SCRATCH D -ImageIndex 6 -NonInteractive
 
 .EXAMPLE
-    # Image mode: Keep specific packages
-    .\lean11.ps1 -ISO E -KeepPackages "Paint","Calculator"
+    # Image mode: Keep specific removal-list packages
+    .\lean11.ps1 -ISO E -KeepPackages "Xbox","Teams"
 
 .EXAMPLE
-    # Debloat mode: Clean live system
+    # Debloat mode: Clean live system (supports -WhatIf for dry-run)
     .\lean11.ps1 -Mode Debloat
+    .\lean11.ps1 -Mode Debloat -WhatIf
 
 .EXAMPLE
-    # Debloat mode: Keep packages, skip OneDrive removal
-    .\lean11.ps1 -Mode Debloat -KeepPackages "WindowsTerminal","Paint" -SkipOneDrive
+    # Debloat mode: Keep Copilot and Office Hub, skip OneDrive removal
+    .\lean11.ps1 -Mode Debloat -KeepPackages "Copilot","OfficeHub" -SkipOneDrive
 
 .EXAMPLE
     # Image mode: With product key for automatic activation
@@ -97,7 +101,7 @@
     Based on official Microsoft DISM and Windows ADK documentation
 #>
 
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess = $true)]
 param (
     [Parameter(Mandatory=$false)]
     [ValidateSet('Image', 'Debloat')]
@@ -139,13 +143,15 @@ param (
 
     [Parameter(Mandatory=$false)]
     [ValidateSet('Recovery', 'Max')]
-    [string]$Compression = 'Recovery'
+    [string]$Compression = 'Recovery',
+
+    [Parameter(Mandatory=$false)]
+    [switch]$KeepWorkDir
 )
 
 # Import required modules (only if running locally)
 if ($PSScriptRoot) {
     Import-Module DISM -ErrorAction SilentlyContinue
-    Import-Module ServerManager -ErrorAction SilentlyContinue
 }
 
 $Script:Config = @{
@@ -168,7 +174,6 @@ $Script:Paths = @{
     MountDir = $null
     IsoOutput = $null
     AutoUnattend = $null
-    AutoUnattendTemplate = $null
     Oscdimg = $null
     TranscriptPath = $null
 }
@@ -179,6 +184,9 @@ $Script:MountedIsoPath = $null
 $Script:SourceDriveLetter = $null
 $Script:OscdimgDownloaded = $false
 $Script:EsdConverted = $false
+$Script:IsElevating = $false
+$Script:KeepPackages = @($KeepPackages)
+$Script:SkipOneDrive = [bool]$SkipOneDrive
 $Script:LoadedRegistryHives = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 
 # PACKAGE POLICY:
@@ -313,7 +321,7 @@ $Script:RegistryOptimizations = @{
         @{Hive='zNTUSER'; Path='SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'; Name='SilentInstalledAppsEnabled'; Type='REG_DWORD'; Value='0'}
         @{Hive='zSOFTWARE'; Path='Policies\Microsoft\Windows\CloudContent'; Name='DisableWindowsConsumerFeatures'; Type='REG_DWORD'; Value='1'}
         @{Hive='zNTUSER'; Path='Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'; Name='ContentDeliveryAllowed'; Type='REG_DWORD'; Value='0'}
-        @{Hive='zSOFTWARE'; Path='Microsoft\PolicyManager\current\device\Start'; Name='ConfigureStartPins'; Type='REG_SZ'; Value='{"pinnedList": [{}]}'}
+        @{Hive='zSOFTWARE'; Path='Microsoft\PolicyManager\current\device\Start'; Name='ConfigureStartPins'; Type='REG_SZ'; Value='{"pinnedList": []}'}
         @{Hive='zNTUSER'; Path='Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'; Name='FeatureManagementEnabled'; Type='REG_DWORD'; Value='0'}
         @{Hive='zNTUSER'; Path='Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'; Name='PreInstalledAppsEverEnabled'; Type='REG_DWORD'; Value='0'}
         @{Hive='zNTUSER'; Path='Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'; Name='SoftLandingEnabled'; Type='REG_DWORD'; Value='0'}
@@ -349,6 +357,8 @@ $Script:ScheduledTasksToRemove = @(
     'Microsoft\Windows\Application Experience\ProgramDataUpdater'
     'Microsoft\Windows\Chkdsk\Proxy'
     'Microsoft\Windows\Windows Error Reporting\QueueReporting'
+    'Microsoft\Windows\Customer Experience Improvement Program\Consolidator'
+    'Microsoft\Windows\Customer Experience Improvement Program\UsbCeip'
 )
 
 $Script:StartMenuShortcutPatterns = @(
@@ -374,6 +384,57 @@ $Script:StartMenuShortcutPatterns = @(
     'Outlook for Windows*'
     'OneNote for Windows 10*'
 )
+
+$Script:ShortcutPatternPackages = @{
+    'LinkedIn*' = @(
+        'LinkedIn'
+        '7EE7776C.LinkedInforWindows'
+        'Microsoft.LinkedIn'
+        'MicrosoftCorporationII.LinkedInForWindows'
+        'LinkedInForWindows'
+    )
+    'WhatsApp*' = @(
+        'WhatsApp'
+        '5319275A.WhatsAppDesktop'
+        'WhatsAppDesktop'
+        'WhatsApp.WhatsApp'
+    )
+    'Microsoft 365 (Office)*' = @(
+        'OfficeHub'
+        'Microsoft.MicrosoftOfficeHub'
+        'MicrosoftCorporationII.MicrosoftOfficeHub'
+        'MicrosoftCorporationII.OfficeHub'
+    )
+    'Office Hub*' = @(
+        'OfficeHub'
+        'Microsoft.MicrosoftOfficeHub'
+        'MicrosoftCorporationII.MicrosoftOfficeHub'
+        'MicrosoftCorporationII.OfficeHub'
+    )
+    'Microsoft 365 Copilot*' = @(
+        'Copilot'
+        'OfficeHub'
+        'Microsoft.Copilot'
+        'Microsoft.MicrosoftOfficeHub'
+    )
+    'Copilot*' = @(
+        'Copilot'
+        'Microsoft.Copilot'
+        'Microsoft.Windows.Ai.Copilot.Provider'
+    )
+    'Outlook (new)*' = @(
+        'Outlook'
+        'Microsoft.OutlookForWindows'
+    )
+    'Outlook for Windows*' = @(
+        'Outlook'
+        'Microsoft.OutlookForWindows'
+    )
+    'OneNote for Windows 10*' = @(
+        'OneNote'
+        'Microsoft.Office.OneNote'
+    )
+}
 
 function Write-Log {
     [CmdletBinding()]
@@ -416,6 +477,170 @@ function Get-AdministratorsGroup {
     }
 }
 
+function Format-Win32CommandLineArgument {
+    param(
+        [AllowEmptyString()]
+        [string]$Value
+    )
+
+    if ([string]::IsNullOrEmpty($Value)) {
+        return '""'
+    }
+
+    if ($Value -notmatch '[\s"]' -and -not $Value.EndsWith('\')) {
+        return $Value
+    }
+
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append([char]'"')
+    $backslashCount = 0
+    foreach ($ch in $Value.ToCharArray()) {
+        if ($ch -eq '\') {
+            $backslashCount++
+        } elseif ($ch -eq '"') {
+            if ($backslashCount -gt 0) {
+                [void]$sb.Append([char]'\', ($backslashCount * 2))
+                $backslashCount = 0
+            }
+            [void]$sb.Append('\"')
+        } else {
+            if ($backslashCount -gt 0) {
+                [void]$sb.Append([char]'\', $backslashCount)
+                $backslashCount = 0
+            }
+            [void]$sb.Append([char]$ch)
+        }
+    }
+    if ($backslashCount -gt 0) {
+        [void]$sb.Append([char]'\', ($backslashCount * 2))
+    }
+    [void]$sb.Append([char]'"')
+    return $sb.ToString()
+}
+
+function Build-ElevationArgumentList {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ScriptPath,
+        [string]$Mode,
+        [string]$ISO,
+        [string]$SCRATCH,
+        [string[]]$KeepPackages = @(),
+        [switch]$SkipOneDrive,
+        [switch]$SkipRegistryOptimizations,
+        [switch]$SkipScheduledTasks,
+        [string]$ProductKey,
+        [switch]$NonInteractive,
+        [int]$ImageIndex = 0,
+        [string]$Compression,
+        [switch]$KeepWorkDir,
+        [switch]$WhatIf
+    )
+
+    $parts = @(
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        (Format-Win32CommandLineArgument -Value $ScriptPath)
+    )
+
+    if ($Mode) { $parts += @('-Mode', $Mode) }
+    if ($ISO) {
+        $normalizedIso = $ISO.Trim()
+        if ($normalizedIso -match '^([c-zC-Z]):?\\?$') {
+            $normalizedIso = "$($Matches[1]):"
+        } elseif (Test-Path -LiteralPath $normalizedIso -ErrorAction SilentlyContinue) {
+            try {
+                $normalizedIso = (Resolve-Path -LiteralPath $normalizedIso -ErrorAction Stop).Path
+            } catch {}
+        }
+        $parts += @('-ISO', (Format-Win32CommandLineArgument -Value $normalizedIso))
+    }
+    if ($SCRATCH) {
+        $scratchLetter = $SCRATCH.Trim().TrimEnd('\').TrimEnd(':')
+        $parts += @('-SCRATCH', $scratchLetter)
+    }
+    if ($KeepPackages -and $KeepPackages.Count -gt 0) {
+        $joinedKeep = ($KeepPackages | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join ','
+        if ($joinedKeep) {
+            $parts += @('-KeepPackages', (Format-Win32CommandLineArgument -Value $joinedKeep))
+        }
+    }
+    if ($SkipOneDrive) { $parts += '-SkipOneDrive' }
+    if ($SkipRegistryOptimizations) { $parts += '-SkipRegistryOptimizations' }
+    if ($SkipScheduledTasks) { $parts += '-SkipScheduledTasks' }
+    if ($ProductKey) {
+        $parts += @('-ProductKey', (Format-Win32CommandLineArgument -Value $ProductKey))
+    }
+    if ($NonInteractive) { $parts += '-NonInteractive' }
+    if ($ImageIndex -gt 0) { $parts += @('-ImageIndex', "$ImageIndex") }
+    if ($Compression) { $parts += @('-Compression', $Compression) }
+    if ($KeepWorkDir) { $parts += '-KeepWorkDir' }
+    if ($WhatIf) { $parts += '-WhatIf' }
+
+    return ($parts -join ' ')
+}
+
+function Get-DismImageArchitecture {
+    param(
+        [string[]]$DismOutput
+    )
+
+    if (-not $DismOutput) { return 'amd64' }
+    $archMatch = $DismOutput | Select-String -Pattern 'Architecture : (.*)' | Select-Object -First 1
+    if ($archMatch -and $archMatch.Matches.Count -gt 0) {
+        $architecture = $archMatch.Matches[0].Groups[1].Value.Trim()
+        if ($architecture -eq 'x64') { return 'amd64' }
+        if (-not [string]::IsNullOrWhiteSpace($architecture)) { return $architecture }
+    }
+    return 'amd64'
+}
+
+function Get-DismImageLanguage {
+    param(
+        [string[]]$DismOutput
+    )
+
+    if (-not $DismOutput) { return 'en-US' }
+    $langMatch = $DismOutput | Select-String -Pattern 'Default system UI language : ([a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})+)' | Select-Object -First 1
+    if ($langMatch -and $langMatch.Matches.Count -gt 0) {
+        $language = $langMatch.Matches[0].Groups[1].Value.Trim()
+        if (-not [string]::IsNullOrWhiteSpace($language)) { return $language }
+    }
+    return 'en-US'
+}
+
+function Get-RegistryValueKind {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RegType
+    )
+
+    switch ($RegType.ToUpperInvariant()) {
+        'REG_DWORD'     { return [Microsoft.Win32.RegistryValueKind]::DWord }
+        'REG_QWORD'     { return [Microsoft.Win32.RegistryValueKind]::QWord }
+        'REG_BINARY'    { return [Microsoft.Win32.RegistryValueKind]::Binary }
+        'REG_MULTI_SZ'  { return [Microsoft.Win32.RegistryValueKind]::MultiString }
+        'REG_EXPAND_SZ' { return [Microsoft.Win32.RegistryValueKind]::ExpandString }
+        default         { return [Microsoft.Win32.RegistryValueKind]::String }
+    }
+}
+
+function Test-KeepAnyPackage {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string[]]$PackageNames
+    )
+
+    foreach ($name in $PackageNames) {
+        if (-not [string]::IsNullOrWhiteSpace($name) -and (Should-KeepPackage -PackageName $name)) {
+            return $true
+        }
+    }
+    return $false
+}
+
 function Initialize-Environment {
     Write-Log "Initializing environment..." -Level Info
 
@@ -424,36 +649,37 @@ function Initialize-Environment {
         $scriptPath = $PSCommandPath
         if (-not $scriptPath -or -not (Test-Path -LiteralPath $scriptPath)) {
             # irm|iex / scriptblock invoke — materialize so -File elevation works
-            $scriptPath = Join-Path $env:TEMP 'lean11.ps1'
+            $scriptPath = Join-Path $env:TEMP "lean11_remote_$PID.ps1"
             try {
                 Invoke-WebRequest -Uri $Script:Config.RemoteScriptUrl -OutFile $scriptPath -UseBasicParsing -ErrorAction Stop
             } catch {
                 throw "Cannot elevate from remote invocation: failed to download script to TEMP. Run an elevated PowerShell first. $_"
             }
         }
-        $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$scriptPath`""
-        if ($Mode) { $arguments += " -Mode $Mode" }
-        if ($ISO) { $arguments += " -ISO `"$ISO`"" }
-        if ($SCRATCH) { $arguments += " -SCRATCH $SCRATCH" }
-        if ($KeepPackages.Count -gt 0) {
-            $escaped = $KeepPackages | ForEach-Object {
-                $escapedValue = $_ -replace '"', '""'
-                "`"$escapedValue`""
-            }
-            $arguments += " -KeepPackages $($escaped -join ',')"
+        $arguments = Build-ElevationArgumentList `
+            -ScriptPath $scriptPath `
+            -Mode $Mode `
+            -ISO $ISO `
+            -SCRATCH $SCRATCH `
+            -KeepPackages $Script:KeepPackages `
+            -SkipOneDrive:$Script:SkipOneDrive `
+            -SkipRegistryOptimizations:$SkipRegistryOptimizations `
+            -SkipScheduledTasks:$SkipScheduledTasks `
+            -ProductKey $ProductKey `
+            -NonInteractive:$NonInteractive `
+            -ImageIndex $ImageIndex `
+            -Compression $Compression `
+            -KeepWorkDir:$KeepWorkDir `
+            -WhatIf:([bool]$WhatIfPreference)
+        $psExe = try { (Get-Process -Id $PID -ErrorAction Stop).Path } catch { 'powershell.exe' }
+        $Script:IsElevating = $true
+        if ($NonInteractive) {
+            $proc = Start-Process -FilePath $psExe -ArgumentList $arguments -Verb RunAs -Wait -PassThru
+            exit $proc.ExitCode
+        } else {
+            Start-Process -FilePath $psExe -ArgumentList $arguments -Verb RunAs
+            exit 0
         }
-        if ($SkipOneDrive) { $arguments += " -SkipOneDrive" }
-        if ($SkipRegistryOptimizations) { $arguments += " -SkipRegistryOptimizations" }
-        if ($SkipScheduledTasks) { $arguments += " -SkipScheduledTasks" }
-        if ($ProductKey) {
-            $escapedProductKey = $ProductKey -replace '"', '""'
-            $arguments += " -ProductKey `"$escapedProductKey`""
-        }
-        if ($NonInteractive) { $arguments += " -NonInteractive" }
-        if ($ImageIndex -gt 0) { $arguments += " -ImageIndex $ImageIndex" }
-        if ($Compression) { $arguments += " -Compression $Compression" }
-        Start-Process -FilePath powershell.exe -ArgumentList $arguments -Verb RunAs
-        exit
     }
 
     if ($PSVersionTable.PSVersion.Major -lt 5 -or ($PSVersionTable.PSVersion.Major -eq 5 -and $PSVersionTable.PSVersion.Minor -lt 1)) {
@@ -480,14 +706,13 @@ function Initialize-Environment {
         }
 
         $Script:Paths.IsoOutput = Join-Path $scriptRoot $Script:Config.IsoName
-        $Script:Paths.AutoUnattendTemplate = Join-Path $scriptRoot 'autounattend.xml'
         # Generated unattend lives in the work dir; never overwrite/delete the repo template
         $Script:Paths.AutoUnattend = Join-Path $Script:Paths.WorkDir 'autounattend.xml'
         $Script:Paths.Oscdimg = Join-Path $scriptRoot 'oscdimg.exe'
 
-        New-Item -ItemType Directory -Force -Path $Script:Paths.WorkDir -ErrorAction SilentlyContinue | Out-Null
-        New-Item -ItemType Directory -Force -Path "$($Script:Paths.WorkDir)\sources" -ErrorAction SilentlyContinue | Out-Null
-        New-Item -ItemType Directory -Force -Path $Script:Paths.MountDir -ErrorAction SilentlyContinue | Out-Null
+        New-Item -ItemType Directory -Force -Path $Script:Paths.WorkDir -ErrorAction Stop | Out-Null
+        New-Item -ItemType Directory -Force -Path "$($Script:Paths.WorkDir)\sources" -ErrorAction Stop | Out-Null
+        New-Item -ItemType Directory -Force -Path $Script:Paths.MountDir -ErrorAction Stop | Out-Null
     }
 
     # Ensure temp directory exists
@@ -499,7 +724,7 @@ function Initialize-Environment {
     $Script:Paths.TranscriptPath = Join-Path $tempPath "$($Script:Config.LogPrefix)_$(Get-Date -Format 'yyyyMMdd_HHmmss').log"
 
     try {
-        Start-Transcript -Path $Script:Paths.TranscriptPath -Append
+        Start-Transcript -Path $Script:Paths.TranscriptPath -Append | Out-Null
     } catch {
         Write-Log "Failed to start transcript: $_" -Level Warning
     }
@@ -536,17 +761,24 @@ function Get-SourceIso {
         } else {
             $isoInput = $ISO
         }
+        $isoInput = ([string]$isoInput).Trim().Trim('"')
 
         # Check if input is a file path (ISO file)
         if ($isoInput -match '\.(iso|ISO)$' -or (Test-Path -LiteralPath $isoInput -PathType Leaf)) {
             Write-Log "Mounting ISO file: $isoInput" -Level Info
             try {
                 $resolvedIsoPath = (Resolve-Path -LiteralPath $isoInput -ErrorAction Stop).Path
+                $alreadyAttached = $false
+                try {
+                    $alreadyAttached = [bool](Get-DiskImage -ImagePath $resolvedIsoPath -ErrorAction Stop).Attached
+                } catch {}
                 $mountResult = Mount-DiskImage -ImagePath $resolvedIsoPath -PassThru -ErrorAction Stop
                 $volDriveLetter = ($mountResult | Get-Volume | Where-Object { $_.DriveLetter } | Select-Object -First 1).DriveLetter
                 $driveLetter = if ($volDriveLetter) { [string]$volDriveLetter } else { $null }
                 if ([string]::IsNullOrWhiteSpace($driveLetter)) {
-                    Dismount-DiskImage -ImagePath $resolvedIsoPath -ErrorAction SilentlyContinue | Out-Null
+                    if (-not $alreadyAttached) {
+                        Dismount-DiskImage -ImagePath $resolvedIsoPath -ErrorAction SilentlyContinue | Out-Null
+                    }
                     $msg = "Failed to get drive letter after mounting ISO"
                     Write-Log $msg -Level Error
                     if ($NonInteractive) { throw $msg }
@@ -554,7 +786,7 @@ function Get-SourceIso {
                     continue
                 }
                 Write-Log "ISO mounted successfully at drive $driveLetter" -Level Success
-                $Script:IsoMountedByScript = $true
+                $Script:IsoMountedByScript = (-not $alreadyAttached)
                 $Script:MountedIsoPath = $resolvedIsoPath
             } catch {
                 Write-Log "Failed to mount ISO: $_" -Level Error
@@ -783,15 +1015,30 @@ function Copy-WindowsSource {
         Write-Log "Calculating source size, this may take a moment..." -Level Info
         $sourceSize = (Get-ChildItem -Path $SourcePath -Recurse -Force -ErrorAction Stop | Measure-Object -Property Length -Sum).Sum / 1GB
         Write-Log "Source size: $([math]::Round($sourceSize, 2))GB" -Level Info
-        $availableSpace = (Get-PSDrive -Name ($Script:Paths.WorkDir -split ':')[0] -ErrorAction Stop).Free / 1GB
+        $workDrive = ($Script:Paths.WorkDir -split ':')[0]
+        $availableSpace = (Get-PSDrive -Name $workDrive -ErrorAction Stop).Free / 1GB
 
-        # More reasonable space requirement - 1.2x instead of 1.5x
-        $requiredSpace = $sourceSize * 1.2
+        $hasEsdOnly = (Test-Path (Join-Path $SourcePath 'sources\install.esd')) -and -not (Test-Path (Join-Path $SourcePath 'sources\install.wim'))
+        $minFloorGb = if ($hasEsdOnly) { 20 } else { 18 }
+        $requiredSpace = [math]::Max($sourceSize * 2.5, $minFloorGb)
         if ($availableSpace -lt $requiredSpace) {
-            Write-Log "Insufficient disk space. Required: $([math]::Round($requiredSpace, 2))GB, Available: $([math]::Round($availableSpace, 2))GB" -Level Error
+            Write-Log "Insufficient disk space on ${workDrive}:. Required: $([math]::Round($requiredSpace, 2))GB, Available: $([math]::Round($availableSpace, 2))GB" -Level Error
             throw "Insufficient disk space for operation"
         }
-        Write-Log "Disk space check passed. Required: $([math]::Round($requiredSpace, 2))GB, Available: $([math]::Round($availableSpace, 2))GB" -Level Info
+        Write-Log "Disk space check passed on ${workDrive}:. Required: $([math]::Round($requiredSpace, 2))GB, Available: $([math]::Round($availableSpace, 2))GB" -Level Info
+
+        if ($Script:Paths.IsoOutput -match '^([a-zA-Z]):') {
+            $outputDrive = $Matches[1]
+            if ($outputDrive -ne $workDrive) {
+                $outputAvailableSpace = (Get-PSDrive -Name $outputDrive -ErrorAction Stop).Free / 1GB
+                $outputRequiredSpace = $sourceSize * 1.2
+                if ($outputAvailableSpace -lt $outputRequiredSpace) {
+                    Write-Log "Insufficient disk space for ISO output on ${outputDrive}:. Required: $([math]::Round($outputRequiredSpace, 2))GB, Available: $([math]::Round($outputAvailableSpace, 2))GB" -Level Error
+                    throw "Insufficient disk space for ISO output"
+                }
+                Write-Log "ISO output space check passed on ${outputDrive}:. Required: $([math]::Round($outputRequiredSpace, 2))GB, Available: $([math]::Round($outputAvailableSpace, 2))GB" -Level Info
+            }
+        }
     } catch [System.Management.Automation.DriveNotFoundException] {
         Write-Log "Could not access target drive for space verification" -Level Error
         throw "Target drive not accessible. Please verify the SCRATCH parameter."
@@ -829,12 +1076,12 @@ function Copy-WindowsSource {
                 Write-Host "  [$($img.ImageIndex)] $($img.ImageName)"
             }
 
-            $index = Resolve-WindowsImageIndex -Images $images -RequestedIndex $Script:ImageIndex -NonInteractiveMode:$NonInteractive -SourceLabel 'install.esd'
+            $index = Resolve-WindowsImageIndex -Images $images -RequestedIndex $ImageIndex -NonInteractiveMode:$NonInteractive -SourceLabel 'install.esd'
             if ($null -eq $index) {
                 do {
                     $rawIndex = Read-Host "Enter the image index to convert"
                     $parsedIndex = 0
-                    if (-not [int]::TryParse($rawIndex.Trim(), [ref]$parsedIndex) -or ($images.ImageIndex -notcontains $parsedIndex)) {
+                    if (-not [int]::TryParse(([string]$rawIndex).Trim(), [ref]$parsedIndex) -or ($images.ImageIndex -notcontains $parsedIndex)) {
                         Write-Log "Invalid index. Please select from the list above." -Level Warning
                         continue
                     }
@@ -934,7 +1181,7 @@ function Select-WindowsImage {
         Write-Host "  [$($img.ImageIndex)] $($img.ImageName)"
     }
 
-    $resolved = Resolve-WindowsImageIndex -Images $images -RequestedIndex $Script:ImageIndex -WasConvertedFromEsd:$Script:EsdConverted -NonInteractiveMode:$NonInteractive -SourceLabel 'install.wim'
+    $resolved = Resolve-WindowsImageIndex -Images $images -RequestedIndex $ImageIndex -WasConvertedFromEsd:$Script:EsdConverted -NonInteractiveMode:$NonInteractive -SourceLabel 'install.wim'
     if ($null -ne $resolved) {
         $selectedName = ($images | Where-Object { [int]$_.ImageIndex -eq $resolved } | Select-Object -First 1).ImageName
         Write-Log "Selected: $selectedName (Index $resolved)" -Level Success
@@ -944,8 +1191,8 @@ function Select-WindowsImage {
     do {
         $rawIndex = Read-Host "Select image index"
         $parsedIndex = 0
-        if ([int]::TryParse($rawIndex.Trim(), [ref]$parsedIndex) -and ($images.ImageIndex -contains $parsedIndex)) {
-            $selectedName = $images | Where-Object { $_.ImageIndex -eq $parsedIndex } | Select-Object -ExpandProperty ImageName
+        if ([int]::TryParse(([string]$rawIndex).Trim(), [ref]$parsedIndex) -and ($images.ImageIndex -contains $parsedIndex)) {
+            $selectedName = ($images | Where-Object { [int]$_.ImageIndex -eq $parsedIndex } | Select-Object -First 1).ImageName
             Write-Log "Selected: $selectedName" -Level Success
             return $parsedIndex
         }
@@ -1029,22 +1276,11 @@ function Mount-WindowsInstallImage {
     try {
         # Detect architecture dynamically
         $imageInfo = & dism /English /Get-WimInfo /wimFile:$wimPath /index:$Index
-        $architectureMatch = $imageInfo | Select-String -Pattern 'Architecture : (.*)'
-        if ($architectureMatch) {
-            $architecture = $architectureMatch.Matches.Groups[1].Value.Trim()
-            if ($architecture -eq 'x64') { $architecture = 'amd64' }
-        } else {
-            $architecture = 'amd64'  # Default assumption
-        }
+        $architecture = Get-DismImageArchitecture -DismOutput $imageInfo
 
         # Detect language dynamically
         $imageIntl = & dism /English /Get-Intl /Image:$($Script:Paths.MountDir)
-        $languageMatch = $imageIntl | Select-String -Pattern 'Default system UI language : ([a-zA-Z]{2}-[a-zA-Z]{2})'
-        if ($languageMatch) {
-            $language = $languageMatch.Matches.Groups[1].Value.Trim()
-        } else {
-            $language = 'en-US'  # Default assumption
-        }
+        $language = Get-DismImageLanguage -DismOutput $imageIntl
 
         Write-Log "Architecture: $architecture | Language: $language" -Level Info
     } catch {
@@ -1065,6 +1301,8 @@ function Test-PackageNameMatch {
         [string]$PackageName,
 
         [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [AllowNull()]
         [string]$Pattern
     )
 
@@ -1103,8 +1341,8 @@ function Remove-BloatwarePackages {
 
     $removalList = @($removalList | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
 
-    if ($KeepPackages.Count -gt 0) {
-        Write-Log "Keeping user-specified packages: $($KeepPackages -join ', ')" -Level Info
+    if ($Script:KeepPackages -and $Script:KeepPackages.Count -gt 0) {
+        Write-Log "Keeping user-specified packages: $($Script:KeepPackages -join ', ')" -Level Info
     }
     $removalList = @($removalList | Where-Object { -not (Should-KeepPackage -PackageName $_) })
 
@@ -1174,6 +1412,9 @@ function Mount-RegistryHives {
                 Write-Log "  Loaded: $($hive.Key)" -Level Info
             } else {
                 if ($shortHiveName -in @('zSOFTWARE', 'zSYSTEM')) {
+                    if ($Script:LoadedRegistryHives.Count -gt 0) {
+                        Dismount-RegistryHives
+                    }
                     throw "Failed to load required registry hive $($hive.Key) from $($hive.Value) (exit $LASTEXITCODE)"
                 }
                 Write-Log "  Failed to load $($hive.Key) (exit $LASTEXITCODE)" -Level Warning
@@ -1209,8 +1450,8 @@ function Set-RegistryOptimization {
         [Parameter(Mandatory=$true)]
         [hashtable]$Optimization,
 
-        [Parameter(Mandatory=$true)]
-        [string]$Description
+        [Parameter(Mandatory=$false)]
+        [string]$Description = ''
     )
 
     if (-not $Script:LoadedRegistryHives.Contains($Optimization.Hive)) {
@@ -1218,11 +1459,24 @@ function Set-RegistryOptimization {
         return
     }
 
-    $path = "HKLM\$($Optimization.Hive)\$($Optimization.Path)"
-
-    & reg add $path /v $Optimization.Name /t $Optimization.Type /d $Optimization.Value /f >$null 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        Write-Log "  Failed to set $path\$($Optimization.Name) (exit $LASTEXITCODE)" -Level Warning
+    $subKeyPath = "$($Optimization.Hive)\$($Optimization.Path)"
+    $regKey = $null
+    try {
+        # Write via .NET RegistryKey API so JSON/quoted values (e.g. ConfigureStartPins)
+        # are never mangled by native command-line quoting in Windows PowerShell 5.1.
+        $regKey = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey($subKeyPath)
+        if ($null -eq $regKey) {
+            throw "CreateSubKey returned null"
+        }
+        $value = Convert-RegistryValue -Definition $Optimization
+        $valueKind = Get-RegistryValueKind -RegType $Optimization.Type
+        $regKey.SetValue($Optimization.Name, $value, $valueKind)
+    } catch {
+        Write-Log "  Failed to set HKLM\$subKeyPath\$($Optimization.Name): $_" -Level Warning
+    } finally {
+        if ($null -ne $regKey) {
+            $regKey.Dispose()
+        }
     }
 }
 
@@ -1249,11 +1503,17 @@ function Apply-RegistryOptimizations {
         Set-RegistryOptimization -Optimization $opt -Description "Local account"
     }
 
-    $keepCopilot = Should-KeepPackage -PackageName 'Microsoft.Copilot'
-    $keepTeams = Should-KeepPackage -PackageName 'MicrosoftTeams'
+    $keepCopilot = Test-KeepAnyPackage -PackageNames @('Microsoft.Copilot', 'Microsoft.Windows.Ai.Copilot.Provider')
+    $keepTeams = Test-KeepAnyPackage -PackageNames @('MicrosoftTeams', 'MSTeams', 'Microsoft.Windows.Teams')
+    $keepMail = Test-KeepAnyPackage -PackageNames @('Microsoft.OutlookForWindows', 'Microsoft.WindowsCommunicationsApps')
+    $keepDevHome = Test-KeepAnyPackage -PackageNames @('Microsoft.Windows.DevHome')
 
     Write-Log "  - Miscellaneous optimizations" -Level Info
     foreach ($opt in $Script:RegistryOptimizations.MiscOptimizations) {
+        if ($Script:SkipOneDrive -and $opt.Name -eq 'DisableFileSyncNGSC') {
+            Write-Log "  Skipping $($opt.Name) (-SkipOneDrive)" -Level Info
+            continue
+        }
         if ($keepCopilot -and $opt.Name -in @('ShowCopilotButton', 'TurnOffWindowsCopilot')) {
             Write-Log "  Skipping $($opt.Name) (Copilot kept via -KeepPackages)" -Level Info
             continue
@@ -1262,15 +1522,27 @@ function Apply-RegistryOptimizations {
             Write-Log "  Skipping Teams DisableInstallation (Teams kept via -KeepPackages)" -Level Info
             continue
         }
+        if ($keepMail -and $opt.Path -like '*\Windows Mail' -and $opt.Name -eq 'PreventRun') {
+            Write-Log "  Skipping Windows Mail PreventRun (Outlook/Mail kept via -KeepPackages)" -Level Info
+            continue
+        }
         Set-RegistryOptimization -Optimization $opt -Description "Misc"
+    }
+
+    if (-not $Script:SkipOneDrive -and $Script:LoadedRegistryHives.Contains('zNTUSER')) {
+        & reg delete 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\Run' /v OneDriveSetup /f >$null 2>&1
     }
 
     $keysToRemove = @(
         'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager\Subscriptions'
         'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager\SuggestedApps'
-        'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\Orchestrator\UScheduler_Oobe\OutlookUpdate'
-        'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\Orchestrator\UScheduler_Oobe\DevHomeUpdate'
     )
+    if (-not $keepMail) {
+        $keysToRemove += 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\Orchestrator\UScheduler_Oobe\OutlookUpdate'
+    }
+    if (-not $keepDevHome) {
+        $keysToRemove += 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\Orchestrator\UScheduler_Oobe\DevHomeUpdate'
+    }
 
     foreach ($key in $keysToRemove) {
         $parts = $key -split '\\', 3
@@ -1286,19 +1558,32 @@ function Remove-TelemetryTasks {
     Write-Log "Removing telemetry scheduled tasks..." -Level Info
 
     $tasksPath = "$($Script:Paths.MountDir)\Windows\System32\Tasks"
+    $adminGroup = Get-AdministratorsGroup
 
     foreach ($task in $Script:ScheduledTasksToRemove) {
         $taskPath = Join-Path $tasksPath $task
-        if (Test-Path $taskPath) {
-            Remove-Item -Path $taskPath -Force -Recurse -ErrorAction SilentlyContinue
-            Write-Log "  Removed: $task" -Level Info
+        if (Test-Path -LiteralPath $taskPath) {
+            try {
+                & takeown /F $taskPath >$null 2>&1
+                & icacls $taskPath /grant "$($adminGroup):(F)" /C >$null 2>&1
+                Remove-Item -LiteralPath $taskPath -Force -Recurse -ErrorAction Stop
+                Write-Log "  Removed: $task" -Level Info
+            } catch {
+                Write-Log "  Failed to remove task '$task': $_" -Level Warning
+            }
         }
     }
 
-    $ceipPath = "$tasksPath\Microsoft\Windows\Customer Experience Improvement Program"
-    if (Test-Path $ceipPath) {
-        Remove-Item -Path $ceipPath -Recurse -Force -ErrorAction SilentlyContinue
-        Write-Log "  Removed: Customer Experience Improvement Program folder" -Level Info
+    $ceipPath = Join-Path $tasksPath 'Microsoft\Windows\Customer Experience Improvement Program'
+    if (Test-Path -LiteralPath $ceipPath) {
+        try {
+            & takeown /F $ceipPath /R /D Y >$null 2>&1
+            & icacls $ceipPath /grant "$($adminGroup):(F)" /T /C >$null 2>&1
+            Remove-Item -LiteralPath $ceipPath -Recurse -Force -ErrorAction Stop
+            Write-Log "  Removed: Customer Experience Improvement Program folder" -Level Info
+        } catch {
+            Write-Log "  Failed to remove Customer Experience Improvement Program folder: $_" -Level Warning
+        }
     }
 
     Write-Log "Telemetry tasks removed" -Level Success
@@ -1317,7 +1602,7 @@ function Dismount-AndExport-Image {
     param(
         [int]$Index,
         [ValidateSet('Recovery', 'Max')]
-        [string]$CompressionType = $Script:Compression
+        [string]$CompressionType = $Compression
     )
 
     if (-not $CompressionType) { $CompressionType = 'Recovery' }
@@ -1356,8 +1641,8 @@ function Dismount-AndExport-Image {
         throw "DISM Export-Image reported success but export file is missing or empty. Original install.wim was preserved."
     }
 
-    Remove-Item -Path $wimPath -Force
-    Rename-Item -Path $tempExportPath -NewName $finalName
+    Remove-Item -Path $wimPath -Force -ErrorAction Stop
+    Rename-Item -Path $tempExportPath -NewName $finalName -ErrorAction Stop
 
     Write-Log "Image export completed ($finalName)" -Level Success
 }
@@ -1368,35 +1653,53 @@ function Process-BootImage {
     $bootWimPath = "$($Script:Paths.WorkDir)\sources\boot.wim"
     $adminGroup = Get-AdministratorsGroup
 
+    $bootImages = @(Get-WindowsImage -ImagePath $bootWimPath -ErrorAction Stop)
+    if ($bootImages.Count -eq 0) {
+        throw "No images found in boot.wim: $bootWimPath"
+    }
+    $bootIndex = if ($bootImages.ImageIndex -contains 2) {
+        2
+    } elseif ($bootImages.Count -eq 1) {
+        [int]$bootImages[0].ImageIndex
+    } else {
+        throw "Expected boot.wim index 2 (Windows Setup), found indexes: $($bootImages.ImageIndex -join ', ')"
+    }
+
     & takeown /F $bootWimPath >$null 2>&1
     & icacls $bootWimPath /grant "$($adminGroup):(F)" >$null 2>&1
     Set-ItemProperty -Path $bootWimPath -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
 
     $bootMounted = $false
-    $hivesMounted = $false
+    $bootSucceeded = $false
     try {
-        Mount-WindowsImage -ImagePath $bootWimPath -Index 2 -Path $Script:Paths.MountDir -ErrorAction Stop
+        Mount-WindowsImage -ImagePath $bootWimPath -Index $bootIndex -Path $Script:Paths.MountDir -ErrorAction Stop
         $bootMounted = $true
 
         Mount-RegistryHives
-        $hivesMounted = $true
 
-        Write-Log "Applying system requirement bypasses to boot image..." -Level Info
+        Write-Log "Applying system requirement bypasses to boot image (index $bootIndex)..." -Level Info
         foreach ($opt in $Script:RegistryOptimizations.SystemRequirementsBypass) {
             Set-RegistryOptimization -Optimization $opt -Description "Boot image bypass"
         }
+
+        $bootSucceeded = $true
     } finally {
-        if ($hivesMounted) {
+        if ($Script:LoadedRegistryHives.Count -gt 0) {
             Dismount-RegistryHives
         }
         if ($bootMounted) {
-            Write-Log "Unmounting boot image..." -Level Info
-            try {
-                Dismount-WindowsImage -Path $Script:Paths.MountDir -Save -ErrorAction Stop
-            } catch {
-                Write-Log "Save dismount failed, discarding boot mount: $_" -Level Warning
+            if ($bootSucceeded) {
+                Write-Log "Saving and unmounting boot image..." -Level Info
+                try {
+                    Dismount-WindowsImage -Path $Script:Paths.MountDir -Save -ErrorAction Stop
+                } catch {
+                    Write-Log "Save dismount failed, discarding boot mount: $_" -Level Warning
+                    Dismount-WindowsImage -Path $Script:Paths.MountDir -Discard -ErrorAction SilentlyContinue
+                    throw
+                }
+            } else {
+                Write-Log "Discarding boot image mount after failure..." -Level Warning
                 Dismount-WindowsImage -Path $Script:Paths.MountDir -Discard -ErrorAction SilentlyContinue
-                throw
             }
         }
     }
@@ -1420,7 +1723,7 @@ function Test-OscdimgIntegrity {
         throw "oscdimg.exe is not a valid PE executable"
     }
     $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
-    if (($peOffset + 24 + 56) -gt $bytes.Length) {
+    if ($peOffset -lt 0 -or ($peOffset + 24 + 60) -gt $bytes.Length) {
         throw "oscdimg.exe PE headers are truncated"
     }
     $peSig = [System.Text.Encoding]::ASCII.GetString($bytes, $peOffset, 4)
@@ -1439,7 +1742,7 @@ function Test-OscdimgIntegrity {
         throw "oscdimg.exe Authenticode status is '$($signature.Status)' (expected Valid)"
     }
     $subject = $signature.SignerCertificate.Subject
-    if ($subject -notmatch 'Microsoft') {
+    if ($subject -notmatch 'CN=Microsoft') {
         throw "oscdimg.exe is not signed by Microsoft (subject: $subject)"
     }
 
@@ -1499,8 +1802,10 @@ function Build-AutoUnattendContent {
         [string]$ProductKey
     )
 
-    $arch = if ($Architecture) { $Architecture } else { 'amd64' }
-    $lang = if ($Language) { $Language } else { 'en-US' }
+    $archRaw = if ($Architecture) { $Architecture } else { 'amd64' }
+    $langRaw = if ($Language) { $Language } else { 'en-US' }
+    $arch = [System.Security.SecurityElement]::Escape($archRaw)
+    $lang = [System.Security.SecurityElement]::Escape($langRaw)
 
     $productKeyComponent = ''
     if ($ProductKey) {
@@ -1566,6 +1871,9 @@ function New-AutoUnattendFile {
     }
 
     $Script:Paths.AutoUnattend = Join-Path $Script:Paths.WorkDir 'autounattend.xml'
+    if (Test-Path -LiteralPath $Script:Paths.AutoUnattend) {
+        Set-ItemProperty -LiteralPath $Script:Paths.AutoUnattend -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
+    }
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($Script:Paths.AutoUnattend, $autounattendContent, $utf8NoBom)
     Write-Log "AutoUnattend file created at $($Script:Paths.AutoUnattend)" -Level Success
@@ -1588,11 +1896,15 @@ function New-BootableIso {
     $etfsboot = "$($Script:Paths.WorkDir)\boot\etfsboot.com"
     $efisys = "$($Script:Paths.WorkDir)\efi\microsoft\boot\efisys.bin"
 
-    if (-not (Test-Path $etfsboot)) {
-        Write-Log "Warning: etfsboot.com not found at $etfsboot" -Level Warning
+    if (-not (Test-Path -LiteralPath $etfsboot)) {
+        throw "Required BIOS boot file not found: $etfsboot"
     }
-    if (-not (Test-Path $efisys)) {
-        Write-Log "Warning: efisys.bin not found at $efisys" -Level Warning
+    if (-not (Test-Path -LiteralPath $efisys)) {
+        throw "Required UEFI boot file not found: $efisys"
+    }
+
+    if ($Script:Paths.WorkDir -match '\s') {
+        Write-Log "Warning: WorkDir contains spaces ('$($Script:Paths.WorkDir)'); oscdimg.exe -bootdata: may fail. Consider passing -SCRATCH to a drive without spaces." -Level Warning
     }
 
     # Create bootdata string
@@ -1629,13 +1941,10 @@ function Clear-WorkingDirectories {
             if ($Script:MountedIsoPath) {
                 Write-Log "Dismounting ISO: $Script:MountedIsoPath..." -Level Info
                 Dismount-DiskImage -ImagePath $Script:MountedIsoPath -ErrorAction Stop | Out-Null
-            } elseif ($Script:SourceDriveLetter) {
-                Write-Log "Dismounting ISO from drive $Script:SourceDriveLetter..." -Level Info
-                Get-Volume -DriveLetter $Script:SourceDriveLetter[0] -ErrorAction SilentlyContinue |
-                    ForEach-Object { Get-DiskImage -DevicePath $_.Path.TrimEnd('\') -ErrorAction SilentlyContinue } |
-                    Dismount-DiskImage -ErrorAction SilentlyContinue
+                Write-Log "ISO dismounted successfully" -Level Success
+            } else {
+                Write-Log "ISO was marked as mounted by script, but image path is unavailable; skipping auto-dismount." -Level Warning
             }
-            Write-Log "ISO dismounted successfully" -Level Success
         } catch {
             Write-Log "Could not dismount ISO: $_" -Level Warning
         } finally {
@@ -1645,11 +1954,16 @@ function Clear-WorkingDirectories {
     }
 
     # Never delete the repo autounattend.xml template. Only remove scratch dirs
-    # and oscdimg.exe when this run downloaded it.
-    $itemsToRemove = @(
-        @{Path=$Script:Paths.WorkDir; Desc="Working directory"}
-        @{Path=$Script:Paths.MountDir; Desc="Mount directory"}
-    )
+    # when -KeepWorkDir is not set, and oscdimg.exe when this run downloaded it.
+    $itemsToRemove = @()
+    if (-not $KeepWorkDir) {
+        $itemsToRemove += @(
+            @{Path=$Script:Paths.WorkDir; Desc="Working directory"}
+            @{Path=$Script:Paths.MountDir; Desc="Mount directory"}
+        )
+    } else {
+        Write-Log "Preserving working and mount directories (-KeepWorkDir)" -Level Info
+    }
     if ($Script:OscdimgDownloaded -and $Script:Paths.Oscdimg) {
         $itemsToRemove += @{Path=$Script:Paths.Oscdimg; Desc="downloaded oscdimg.exe"}
     }
@@ -1709,8 +2023,8 @@ function Should-KeepPackage {
 
     $keepPatterns = @()
     if ($Script:DefaultKeepPackages) { $keepPatterns += $Script:DefaultKeepPackages }
-    if ($KeepPackages) {
-        $keepPatterns += @($KeepPackages | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($Script:KeepPackages) {
+        $keepPatterns += @($Script:KeepPackages | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     }
 
     foreach ($keep in $keepPatterns) {
@@ -1870,8 +2184,10 @@ function Remove-InstalledPackages {
     }
 
     $cachedInventory = $null
+    $removedFullNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 
     foreach ($entry in $targets) {
+        if ($entry.PackageName -and $removedFullNames.Contains($entry.PackageName)) { continue }
         if (-not $PSCmdlet.ShouldProcess($entry.DisplayName, 'Remove-AppxPackage')) { continue }
         $instances = @()
 
@@ -1899,8 +2215,10 @@ function Remove-InstalledPackages {
         }
 
         foreach ($instance in $instances) {
+            if ($removedFullNames.Contains($instance.PackageFullName)) { continue }
             try {
                 Remove-AppxPackage -Package $instance.PackageFullName -AllUsers -ErrorAction Stop
+                [void]$removedFullNames.Add($instance.PackageFullName)
                 Write-Log "  Removed installed: $($instance.Name)" -Level Success
             } catch {
                 Write-Log ("  Failed to remove {0}: {1}" -f $instance.Name, $_) -Level Warning
@@ -1918,6 +2236,18 @@ function Remove-OneDriveDebloat {
         "$env:SystemRoot\SysWOW64\OneDriveSetup.exe"
     )
 
+    $runningOneDrive = @(Get-Process -Name 'OneDrive' -ErrorAction SilentlyContinue)
+    foreach ($odProc in $runningOneDrive) {
+        if ($PSCmdlet.ShouldProcess("OneDrive (PID $($odProc.Id))", 'Stop process before uninstall')) {
+            try {
+                Stop-Process -Id $odProc.Id -Force -ErrorAction Stop
+                Write-Log "  Stopped OneDrive process (PID $($odProc.Id))" -Level Info
+            } catch {
+                Write-Log ("  Failed to stop OneDrive process (PID {0}): {1}" -f $odProc.Id, $_) -Level Warning
+            }
+        }
+    }
+
     $found = $false
 
     foreach ($path in $oneDrivePaths) {
@@ -1925,8 +2255,12 @@ function Remove-OneDriveDebloat {
         $found = $true
         if (-not $PSCmdlet.ShouldProcess($path, 'Uninstall OneDrive')) { continue }
         try {
-            Start-Process -FilePath $path -ArgumentList '/uninstall' -Wait -ErrorAction Stop
-            Write-Log "  Invoked OneDrive uninstaller: $path" -Level Success
+            $proc = Start-Process -FilePath $path -ArgumentList '/uninstall' -Wait -PassThru -ErrorAction Stop
+            if ($proc.ExitCode -eq 0) {
+                Write-Log "  Invoked OneDrive uninstaller: $path" -Level Success
+            } else {
+                Write-Log ("  OneDrive uninstaller exited with code {0}: {1}" -f $proc.ExitCode, $path) -Level Warning
+            }
         } catch {
             Write-Log ("  Failed to uninstall OneDrive via {0}: {1}" -f $path, $_) -Level Warning
         }
@@ -1957,7 +2291,8 @@ function Remove-OneDriveDebloat {
 function Remove-StartMenuShortcuts {
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
-        [string[]]$Patterns = $Script:StartMenuShortcutPatterns
+        [string[]]$Patterns = $Script:StartMenuShortcutPatterns,
+        [string[]]$SearchPaths = @()
     )
 
     if (-not $Patterns -or $Patterns.Count -eq 0) {
@@ -1965,33 +2300,41 @@ function Remove-StartMenuShortcuts {
         return
     }
 
-    $systemDrive = $env:SystemDrive
-    if (-not $systemDrive) { $systemDrive = 'C:' }
-
     $candidatePaths = [System.Collections.Generic.HashSet[string]]::new()
 
-    $programDataPath = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs'
-    if (Test-Path $programDataPath) {
-        [void]$candidatePaths.Add((Get-Item -LiteralPath $programDataPath).FullName)
-    }
-
-    $defaultProfilePath = Join-Path $systemDrive 'Users\Default\AppData\Roaming\Microsoft\Windows\Start Menu\Programs'
-    if (Test-Path $defaultProfilePath) {
-        [void]$candidatePaths.Add((Get-Item -LiteralPath $defaultProfilePath).FullName)
-    }
-
-    try {
-        $userProfiles = Get-ChildItem -Path (Join-Path $systemDrive 'Users') -Directory -ErrorAction Stop |
-            Where-Object { $_.Name -notmatch '^(Default|Default User|All Users|Public)$' }
-
-        foreach ($profile in $userProfiles) {
-            $userStartMenu = Join-Path $profile.FullName 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs'
-            if (Test-Path $userStartMenu) {
-                [void]$candidatePaths.Add((Get-Item -LiteralPath $userStartMenu).FullName)
+    if ($SearchPaths -and $SearchPaths.Count -gt 0) {
+        foreach ($sp in $SearchPaths) {
+            if ($sp -and (Test-Path -LiteralPath $sp)) {
+                [void]$candidatePaths.Add((Get-Item -LiteralPath $sp).FullName)
             }
         }
-    } catch {
-        Write-Log ("Failed to enumerate user profiles for Start menu cleanup: {0}" -f $_) -Level Warning
+    } else {
+        $systemDrive = $env:SystemDrive
+        if (-not $systemDrive) { $systemDrive = 'C:' }
+
+        $programDataPath = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs'
+        if (Test-Path $programDataPath) {
+            [void]$candidatePaths.Add((Get-Item -LiteralPath $programDataPath).FullName)
+        }
+
+        $defaultProfilePath = Join-Path $systemDrive 'Users\Default\AppData\Roaming\Microsoft\Windows\Start Menu\Programs'
+        if (Test-Path $defaultProfilePath) {
+            [void]$candidatePaths.Add((Get-Item -LiteralPath $defaultProfilePath).FullName)
+        }
+
+        try {
+            $userProfiles = Get-ChildItem -Path (Join-Path $systemDrive 'Users') -Directory -ErrorAction Stop |
+                Where-Object { $_.Name -notmatch '^(Default|Default User|All Users|Public)$' }
+
+            foreach ($profile in $userProfiles) {
+                $userStartMenu = Join-Path $profile.FullName 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs'
+                if (Test-Path $userStartMenu) {
+                    [void]$candidatePaths.Add((Get-Item -LiteralPath $userStartMenu).FullName)
+                }
+            }
+        } catch {
+            Write-Log ("Failed to enumerate user profiles for Start menu cleanup: {0}" -f $_) -Level Warning
+        }
     }
 
     if ($candidatePaths.Count -eq 0) {
@@ -2003,8 +2346,8 @@ function Remove-StartMenuShortcuts {
     $removed = 0
     $visited = [System.Collections.Generic.HashSet[string]]::new()
     $keepShortcutTokens = @()
-    if ($KeepPackages) {
-        $keepShortcutTokens = @($KeepPackages | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($Script:KeepPackages) {
+        $keepShortcutTokens = @($Script:KeepPackages | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     }
 
     foreach ($path in $candidatePaths) {
@@ -2028,6 +2371,11 @@ function Remove-StartMenuShortcuts {
                 if ($shortcut.BaseName -like "*$keepToken*" -or $shortcut.Name -like "*$keepToken*") {
                     $keptByUser = $true
                     break
+                }
+            }
+            if (-not $keptByUser -and $Script:ShortcutPatternPackages.ContainsKey($matchedPattern)) {
+                if (Test-KeepAnyPackage -PackageNames $Script:ShortcutPatternPackages[$matchedPattern]) {
+                    $keptByUser = $true
                 }
             }
             if ($keptByUser) {
@@ -2094,11 +2442,12 @@ function Set-RegistryValueDebloat {
 
     $targetPath = Resolve-RegPath -Hive $Definition.Hive -Path $Definition.Path
     $propertyType = switch ($Definition.Type.ToUpper()) {
-        'REG_DWORD' { 'DWord' }
-        'REG_QWORD' { 'QWord' }
-        'REG_BINARY' { 'Binary' }
-        'REG_MULTI_SZ' { 'MultiString' }
-        default { 'String' }
+        'REG_DWORD'     { 'DWord' }
+        'REG_QWORD'     { 'QWord' }
+        'REG_BINARY'    { 'Binary' }
+        'REG_MULTI_SZ'  { 'MultiString' }
+        'REG_EXPAND_SZ' { 'ExpandString' }
+        default         { 'String' }
     }
 
     if (-not (Test-Path $targetPath)) {
@@ -2173,14 +2522,15 @@ function Apply-RegistryOptimizationsDebloat {
 
     Write-Log "Applying registry optimizations..." -Level Info
 
-    $keepCopilot = Should-KeepPackage -PackageName 'Microsoft.Copilot'
-    $keepTeams = Should-KeepPackage -PackageName 'MicrosoftTeams'
+    $keepCopilot = Test-KeepAnyPackage -PackageNames @('Microsoft.Copilot', 'Microsoft.Windows.Ai.Copilot.Provider')
+    $keepTeams = Test-KeepAnyPackage -PackageNames @('MicrosoftTeams', 'MSTeams', 'Microsoft.Windows.Teams')
+    $keepMail = Test-KeepAnyPackage -PackageNames @('Microsoft.OutlookForWindows', 'Microsoft.WindowsCommunicationsApps')
 
     foreach ($category in $Script:DebloatRegistryCategories) {
         Write-Log "  - $category" -Level Info
         foreach ($offlineDefinition in $Script:RegistryOptimizations[$category]) {
             $definition = ConvertTo-LiveRegistryDefinition -Definition $offlineDefinition
-            if ($SkipOneDrive -and $definition.Name -eq 'DisableFileSyncNGSC') {
+            if ($Script:SkipOneDrive -and $definition.Name -eq 'DisableFileSyncNGSC') {
                 Write-Log "  Skipping $($definition.Name) (-SkipOneDrive)" -Level Info
                 continue
             }
@@ -2190,6 +2540,10 @@ function Apply-RegistryOptimizationsDebloat {
             }
             if ($keepTeams -and $definition.Path -like '*\Teams' -and $definition.Name -eq 'DisableInstallation') {
                 Write-Log "  Skipping Teams DisableInstallation (Teams kept via -KeepPackages)" -Level Info
+                continue
+            }
+            if ($keepMail -and $definition.Path -like '*\Windows Mail' -and $definition.Name -eq 'PreventRun') {
+                Write-Log "  Skipping Windows Mail PreventRun (Outlook/Mail kept via -KeepPackages)" -Level Info
                 continue
             }
             Set-RegistryValueDebloat -Definition $definition
@@ -2203,17 +2557,11 @@ function Disable-TelemetryTasksDebloat {
 
     Write-Log "Disabling telemetry-related scheduled tasks..." -Level Info
 
-    $debloatScheduledTasks = @(
-        '\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser'
-        '\Microsoft\Windows\Application Experience\ProgramDataUpdater'
-        '\Microsoft\Windows\Windows Error Reporting\QueueReporting'
-        '\Microsoft\Windows\Customer Experience Improvement Program\Consolidator'
-    )
-
-    foreach ($task in $debloatScheduledTasks) {
+    foreach ($taskRelative in $Script:ScheduledTasksToRemove) {
+        $task = "\$($taskRelative.TrimStart('\'))"
         if (-not $PSCmdlet.ShouldProcess($task, 'Disable scheduled task')) { continue }
         # Avoid piping native output — it can clear/misreport $LASTEXITCODE in Windows PowerShell
-        & schtasks.exe /Change /TN $task /Disable 2>&1 | Out-Null
+        & schtasks.exe /Change /TN $task /Disable >$null 2>&1
         $taskExit = $LASTEXITCODE
         if ($taskExit -eq 0) {
             Write-Log "  Disabled: $task" -Level Success
@@ -2231,7 +2579,7 @@ function Start-DebloatMode {
     Remove-ProvisionedPackages -Candidates $candidates
     Remove-InstalledPackages -Candidates $candidates
 
-    if (-not $SkipOneDrive) {
+    if (-not $Script:SkipOneDrive) {
         Remove-OneDriveDebloat
     } else {
         Write-Log "Skipping OneDrive removal as requested." -Level Info
@@ -2257,6 +2605,11 @@ function Start-DebloatMode {
 function Start-ImageMode {
     Write-Log "Starting Image mode for Windows 11 ISO optimization..." -Level Info
 
+    if ($WhatIfPreference) {
+        Write-Log "-WhatIf dry-run is supported in Debloat mode only. Image mode made no changes." -Level Warning
+        return
+    }
+
     $driveLetter = Get-SourceIso
 
     # Verify drive is still accessible before proceeding
@@ -2274,24 +2627,25 @@ function Start-ImageMode {
     $selectedImageIndex = Select-WindowsImage
     $imageInfo = $null
     $imageMounted = $false
-    $hivesMounted = $false
 
     try {
         $imageInfo = Mount-WindowsInstallImage -Index $selectedImageIndex
         $imageMounted = $true
 
         Remove-BloatwarePackages
-        Remove-OneDrive
+        if (-not $Script:SkipOneDrive) {
+            Remove-OneDrive
+        } else {
+            Write-Log "Skipping OneDrive removal as requested (-SkipOneDrive)." -Level Info
+        }
 
         try {
             Mount-RegistryHives
-            $hivesMounted = $true
             Apply-RegistryOptimizations
             Remove-TelemetryTasks
         } finally {
-            if ($hivesMounted) {
+            if ($Script:LoadedRegistryHives.Count -gt 0) {
                 Dismount-RegistryHives
-                $hivesMounted = $false
             }
         }
 
@@ -2302,9 +2656,8 @@ function Start-ImageMode {
         Process-BootImage
         New-BootableIso -Architecture $imageInfo.Architecture -Language $imageInfo.Language
     } catch {
-        if ($hivesMounted) {
+        if ($Script:LoadedRegistryHives.Count -gt 0) {
             try { Dismount-RegistryHives } catch {}
-            $hivesMounted = $false
         }
         if ($imageMounted) {
             Write-Log "Discarding mounted install image after failure..." -Level Warning
@@ -2349,11 +2702,20 @@ if (-not $script:Lean11IsDotSourced) {
             } catch {}
         }
 
-        if ($Mode -eq 'Image') {
+        if (($Mode -eq 'Image') -and (-not $Script:IsElevating)) {
             Clear-WorkingDirectories
         }
 
-        if (-not $NonInteractive) {
+        if ((-not $Script:IsElevating) -and $PSCommandPath -and $env:TEMP) {
+            $tempRoot = [System.IO.Path]::GetFullPath($env:TEMP).TrimEnd('\', '/')
+            $resolvedSelf = [System.IO.Path]::GetFullPath($PSCommandPath)
+            if ($resolvedSelf.StartsWith($tempRoot, [System.StringComparison]::OrdinalIgnoreCase) -and
+                ($resolvedSelf -match '[\\/]lean11_remote_\d+\.ps1$')) {
+                Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        if ((-not $NonInteractive) -and (-not $Script:IsElevating)) {
             Write-Host "`nPress Enter to exit..."
             Read-Host
         }

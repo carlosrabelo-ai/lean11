@@ -88,6 +88,7 @@ Execute em uma sessão **elevada** do PowerShell.
 
 ```powershell
 .\lean11.ps1 -Mode Debloat
+.\lean11.ps1 -Mode Debloat -WhatIf
 .\lean11.ps1 -Mode Debloat -SkipOneDrive
 .\lean11.ps1 -Mode Debloat -KeepPackages "Xbox","Teams"
 .\lean11.ps1 -Mode Debloat -SkipRegistryOptimizations -SkipScheduledTasks
@@ -125,13 +126,13 @@ Saída: `lean11.iso` ao lado do script, além do transcript em `%TEMP%`.
 
 | Área | Comportamento |
 |------|---------------|
-| AppX | Gaming, Office Hub, Outlook, Teams, Copilot, Phone Link, Widgets, helpers OEM e mais, quando presentes |
+| AppX | Gaming, Office Hub, Outlook, Teams, Copilot, Phone Link, Widgets, helpers OEM, Media Player (`Microsoft.ZuneMusic`), Relógio (`WindowsAlarms`), Gravador de Som, Mapas e mais, quando presentes (todos preserváveis via `-KeepPackages`) |
 | Mantidos por padrão | Store, Defender, Update, Edge, Terminal, Paint, Ferramenta de Captura, Sticky Notes, codecs, GPU/áudio OEM |
 | Copilot | Remoção do app + `TurnOffWindowsCopilot`; M365 Copilot = Office Hub (também removido). Preserve com `-KeepPackages "Copilot","OfficeHub"` |
 | Telemetria / ads | Tweaks de registro e tarefas nos dois modos |
 | Bypass de hardware | Só Image (TPM / Secure Boot / RAM / CPU) |
 | Unattend OOBE | Só Image — oculta conta online; sem admin com senha vazia |
-| OneDrive | Image remove `OneDriveSetup.exe` offline; Debloat desinstala e aplica `DisableFileSyncNGSC` salvo `-SkipOneDrive` (Documents do usuário não são apagados) |
+| OneDrive | Image remove `OneDriveSetup.exe` offline e a entrada Run `OneDriveSetup`; Debloat encerra `OneDrive.exe`, desinstala e aplica `DisableFileSyncNGSC` — ambos respeitam `-SkipOneDrive` (Documents do usuário não são apagados) |
 
 ### Limitações
 
@@ -140,6 +141,7 @@ Saída: `lean11.iso` ao lado do script, além do transcript em `%TEMP%`.
 - OneDrive pode ser difícil de restaurar após a remoção
 - Rede necessária se o ADK estiver ausente e for preciso baixar `oscdimg.exe`
 - *Sugestões* do Menu Iniciar (anúncios LinkedIn/WhatsApp) não são AppX — limpeza de pin + política de consumer features ajudam; desafixe manualmente se restarem
+- No modo Debloat, se o UAC elevar para uma conta administradora diferente do usuário interativo, ajustes em `HKCU` e `%LOCALAPPDATA%` aplicam-se à conta elevada
 
 ## Configuração
 
@@ -166,12 +168,14 @@ $Script:PackageCategories = @{
 | `-ISO` | Image | Letra (`E`) ou caminho para `.iso` |
 | `-SCRATCH` | Image | Letra da unidade para work/mount |
 | `-KeepPackages` | ambos | Padrões a preservar na remoção |
-| `-SkipOneDrive` | Debloat | Pular desinstalação do OneDrive |
+| `-SkipOneDrive` | ambos | Pular remoção do OneDrive e `DisableFileSyncNGSC` |
 | `-SkipRegistryOptimizations` | Debloat | Pular tweaks de registro ao vivo |
 | `-SkipScheduledTasks` | Debloat | Pular desabilitar tarefas de telemetria |
 | `-ProductKey` | Image | Injetar no unattend gerado |
 | `-ImageIndex` | Image | Índice da edição a selecionar em `install.esd`/`install.wim` |
 | `-Compression` | Image | `Recovery` (padrão, gera `install.esd`) ou `Max` (`install.wim`) |
+| `-KeepWorkDir` | Image | Preservar diretórios de trabalho e montagem após execução ou falha |
+| `-WhatIf` | Debloat | Simular alterações sem modificar o sistema |
 | `-NonInteractive` | ambos | Pular prompts interativos e falhar em entradas ausentes/ambíguas |
 
 ## Estrutura do Projeto

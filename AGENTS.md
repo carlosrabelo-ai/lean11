@@ -6,7 +6,7 @@ Engineering guidelines for coding agents working on **Lean11**.
 
 - **Purpose**: Dual-mode PowerShell 5.1+ optimizer for Windows 11:
   - **Image mode** (default): customizes an official Windows 11 ISO offline via DISM (`boot.wim` + `install.wim`/`install.esd`) and builds `lean11.iso`.
-  - **Debloat mode**: cleans removable AppX bloat, OneDrive (unless `-SkipOneDrive`), promotional Start Menu shortcuts, registry policies, and telemetry tasks on a live Windows 11 PC.
+  - **Debloat mode**: cleans removable AppX bloat, OneDrive (unless `-SkipOneDrive`), promotional Start Menu shortcuts, registry policies, and telemetry tasks on a live Windows 11 PC (supports `-WhatIf` dry-run).
 - **Repository**: `carlosrabelo-ai/lean11` (branch `master`)
 - **License**: MIT (`Copyright (c) 2026 Carlos Rabelo`)
 
@@ -15,6 +15,7 @@ Engineering guidelines for coding agents working on **Lean11**.
 - `lean11.ps1` — Main script and all helper functions. Supports dot-sourcing (skips main execution when `$script:Lean11IsDotSourced` is true) so pure helpers can be unit-tested without Admin privileges or an ISO.
 - `autounattend.xml` — Reference OOBE unattend template in the repo root. **Never overwrite or delete it**; Image mode generates its own `autounattend.xml` inside `lean11_work\`.
 - `tests/lean11.Tests.ps1` — Pester 5+ unit tests for pure helpers and policies (no Admin rights or Windows 11 ISO required).
+- `.github/workflows/ci.yml` — GitHub Actions CI running `xmllint` (Ubuntu) plus `Invoke-Pester` and `PSScriptAnalyzer` (Windows).
 - `README.md` / `README-PT.md` — Bilingual documentation (must stay in sync).
 - `LICENSE` — MIT license text.
 
@@ -26,7 +27,7 @@ Engineering guidelines for coding agents working on **Lean11**.
   - Core apps (Terminal, Store, Defender, Windows Update, Edge, Sticky Notes, Calculator, Camera, codecs, OEM GPU/audio) stay by omission — do not add them to `$Script:PackageCategories`.
 - **Registry Policy**:
   - `$Script:RegistryOptimizations` is the single source of truth for both modes.
-  - **Image mode** loads offline hives into `$Script:LoadedRegistryHives` via `Mount-RegistryHives`, skips any hive not loaded (e.g., `zNTUSER` when processing `boot.wim`), runs `[gc]::Collect()` + `[gc]::WaitForPendingFinalizers()` before `reg unload`, and dismounts only hives it loaded.
+  - **Image mode** loads offline hives into `$Script:LoadedRegistryHives` via `Mount-RegistryHives`, writes via `[Microsoft.Win32.Registry]` (`RegistryKey.SetValue`) to avoid PS 5.1 native quoting issues, skips any hive not loaded (e.g., `zNTUSER` when processing `boot.wim`), runs `[gc]::Collect()` + `[gc]::WaitForPendingFinalizers()` before `reg unload`, and dismounts only hives it loaded.
   - **Debloat mode** iterates `$Script:DebloatRegistryCategories` (`TelemetryDisable`, `SponsoredAppsDisable`, `MiscOptimizations`) and maps each entry through `ConvertTo-LiveRegistryDefinition` (`zNTUSER` -> `HKCU`, `zSOFTWARE` -> `HKLM\SOFTWARE`, `zSYSTEM` `ControlSet001\*` -> `HKLM\SYSTEM\CurrentControlSet\*`, `zDEFAULT` -> `HKU\.DEFAULT`).
 - **Start Menu Cleanup**:
   - `$Script:StartMenuShortcutPatterns` targets promotional/Store shortcuts only. Never add broad wildcards like `Office*`, `Outlook*`, `OneNote*`, or `Microsoft 365*` that would delete desktop Office shortcuts.
@@ -54,7 +55,7 @@ Engineering guidelines for coding agents working on **Lean11**.
   - Pass `-ErrorAction Stop` to registry and DISM cmdlets inside `try/catch` blocks.
 - **User Flags & Security**:
   - Split comma-separated tokens in `-KeepPackages` (required after `-File` auto-elevation).
-  - Honor `-KeepPackages` (packages, shortcuts, Copilot/Teams policies), `-SkipOneDrive` (uninstall + `DisableFileSyncNGSC`), and `-NonInteractive` (fail closed on missing/ambiguous inputs; skip `Read-Host` and `Clear-Host`).
+  - Honor `-KeepPackages` (packages, shortcuts, Copilot/Teams/Outlook/DevHome policies), `-SkipOneDrive` (both modes: uninstall/Run cleanup + `DisableFileSyncNGSC`), `-KeepWorkDir` (Image mode: preserve scratch/mount dirs), `-WhatIf` (Debloat dry-run), and `-NonInteractive` (fail closed on missing/ambiguous inputs; skip `Read-Host` and `Clear-Host`).
   - Keep `Test-OscdimgIntegrity` (PE TimeDateStamp/SizeOfImage + Microsoft Authenticode check).
   - Write generated `autounattend.xml` as UTF-8 without BOM, and never generate blank-password admin accounts.
 
